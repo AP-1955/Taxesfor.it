@@ -61,6 +61,7 @@ DEFAULT_CATEGORY_ROUTING: dict[TransactionCategory, list[AgentType]] = {
     TransactionCategory.SALES_TAX_COLLECTED: [AgentType.SALES_CONSUMPTION],
     TransactionCategory.EXCISE_TAX_PAID: [AgentType.EXCISE],
     TransactionCategory.FOREIGN_ACCOUNT_ACTIVITY: [AgentType.INTERNATIONAL],
+    TransactionCategory.DEDUCTIBLE_PAYMENT: [AgentType.INCOME],
     TransactionCategory.UNCATEGORIZED: [],  # forces a manual RoutingRule or human review
 }
 
@@ -69,6 +70,16 @@ class TaskPriority(str, Enum):
     CRITICAL = "CRITICAL"          # blocks filing, e.g. an unresolved income source
     STANDARD = "STANDARD"
     OPTIMIZATION = "OPTIMIZATION"  # optional strategic review, e.g. loss harvesting
+
+
+# Cross-agent ordering: an agent's task waits for these agents' tasks
+# (same jurisdiction) to finish first, e.g. Capital Gains needs the cost
+# basis that the Property or Inheritance agent establishes.
+AGENT_DEPENDENCIES: dict[AgentType, list[AgentType]] = {
+    AgentType.CAPITAL_GAINS: [AgentType.PROPERTY, AgentType.INHERITANCE],
+    AgentType.INCOME: [AgentType.SELF_EMPLOYMENT],
+    AgentType.GIFT: [AgentType.INHERITANCE],
+}
 
 
 class RoutingReason(str, Enum):
@@ -229,10 +240,27 @@ class ProposedTreatment(BaseModel):
     tax_effect: Money = Field(..., description="Estimated impact on tax liability, for optimization/UI purposes only.")
     citations: list[Citation] = Field(default_factory=list)
     confidence: float = Field(..., ge=0.0, le=1.0)
+    transaction_ids: list[str] = Field(
+        default_factory=list,
+        description="Source transactions this treatment is based on; lets the Accounting Agent de-duplicate.",
+    )
+
+
+class Opportunity(BaseModel):
+    """A tax-saving idea surfaced by an Agent. Advisory only: it never
+    changes the computed tax, it is shown to the filer in the Output."""
+
+    opportunity_id: str = Field(default_factory=lambda: new_id("opp"))
+    agent_type: AgentType
+    title: str
+    detail: str
+    estimated_savings: Optional[Money] = None
+    citations: list[Citation] = Field(default_factory=list)
 
 
 class AgentResponseStatus(str, Enum):
     COMPLETED = "COMPLETED"
+    NO_ACTION = "NO_ACTION"  # reviewed the transactions; nothing to claim or suggest
     NEEDS_MORE_INFO = "NEEDS_MORE_INFO"
     ESCALATE_TO_HUMAN = "ESCALATE_TO_HUMAN"
     FAILED = "FAILED"
@@ -257,6 +285,7 @@ class AgentResponse(BaseModel):
         description="Machine-readable flags the deterministic layer should specifically re-check.",
     )
     missing_info_requests: list[str] = Field(default_factory=list)
+    opportunities: list[Opportunity] = Field(default_factory=list)
     reasoning_summary: Optional[str] = Field(
         default=None, description="Human-readable rationale, surfaced to reviewers, never used directly in math."
     )
@@ -268,6 +297,8 @@ class AgentResponse(BaseModel):
     def status_matches_payload(self) -> "AgentResponse":
         if self.status == AgentResponseStatus.NEEDS_MORE_INFO and not self.missing_info_requests:
             raise ValueError("NEEDS_MORE_INFO status requires at least one entry in missing_info_requests")
-        if self.status == AgentResponseStatus.COMPLETED and not self.proposed_treatments:
-            raise ValueError("COMPLETED status requires at least one proposed_treatment")
+        if self.status == AgentResponseStatus.COMPLETED and not (self.proposed_treatments or self.opportunities):
+            raise ValueError("COMPLETED status requires at least one proposed_treatment or opportunity")
+        if self.status == AgentResponseStatus.NO_ACTION and not self.reasoning_summary:
+            raise ValueError("NO_ACTION status requires a reasoning_summary explaining why")
         return self

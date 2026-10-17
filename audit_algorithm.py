@@ -285,7 +285,17 @@ class SALTDeductionCapRule(ComplianceRule):
     applies_to = TreatmentCategory.SALT_DEDUCTION
 
     def evaluate(self, treatment: ProposedTreatment, ctx: TaxpayerContext) -> ValidationFinding:
-        limit = get_limit(ctx.tax_year, "deductions", "salt_cap")
+        key = "married_filing_separately" if ctx.filing_status == "married_filing_separately" else "default"
+        limit = get_limit(ctx.tax_year, "deductions", "salt_cap", key)
+        try:
+            # High-income phase-down (AGI used as the MAGI figure).
+            threshold = get_limit(ctx.tax_year, "deductions", "salt_phase_down", "magi_threshold", key)
+            rate = get_limit(ctx.tax_year, "deductions", "salt_phase_down", "rate")
+            floor = get_limit(ctx.tax_year, "deductions", "salt_phase_down", "floor", key)
+            if ctx.agi.amount > threshold:
+                limit = max(floor, limit - (ctx.agi.amount - threshold) * rate)
+        except TaxLibraryError:
+            pass  # year without a phase-down: the flat cap applies
         limit_money = Money(amount=limit, currency=treatment.claimed_amount.currency)
         claimed = treatment.claimed_amount
 
@@ -448,12 +458,19 @@ class AuditAlgorithm:
             self._rules_by_category[rule.applies_to].append(rule)
 
     def audit(self, agent_response: AgentResponse, ctx: TaxpayerContext) -> AuditReport:
+        return self.audit_treatments(agent_response.proposed_treatments, ctx, agent_response.response_id)
+
+    def audit_treatments(
+        self, treatments: list[ProposedTreatment], ctx: TaxpayerContext, response_id: str
+    ) -> AuditReport:
+        """Audit any list of treatments — used for the Accounting Agent's
+        consolidated set, which spans several Agents' responses."""
         findings: list[ValidationFinding] = []
 
         try:
             get_tax_year_table(ctx.tax_year)
         except TaxLibraryError as e:
-            for treatment in agent_response.proposed_treatments:
+            for treatment in treatments:
                 findings.append(ValidationFinding(
                     treatment_id=treatment.treatment_id,
                     rule_id="TAX_LIBRARY_UNAVAILABLE",
@@ -461,9 +478,9 @@ class AuditAlgorithm:
                     severity=Severity.ERROR,
                     message=str(e),
                 ))
-            return AuditReport(response_id=agent_response.response_id, findings=findings)
+            return AuditReport(response_id=response_id, findings=findings)
 
-        for treatment in agent_response.proposed_treatments:
+        for treatment in treatments:
             applicable = self._rules_by_category.get(treatment.category, [])
 
             if not applicable:
@@ -492,4 +509,4 @@ class AuditAlgorithm:
                         citation=rule.citation,
                     ))
 
-        return AuditReport(response_id=agent_response.response_id, findings=findings)
+        return AuditReport(response_id=response_id, findings=findings)

@@ -55,17 +55,34 @@ TAX_LIBRARY: dict[int, dict[str, Any]] = {
             "lifetime_exemption": Decimal("13990000"),
         },
         "deductions": {
-            "salt_cap": Decimal("10000"),
+            # One Big Beautiful Bill Act (P.L. 119-21) raised the SALT cap for
+            # 2025 and phases it down for high earners (see salt_phase_down).
+            "salt_cap": {
+                "default": Decimal("40000"),
+                "married_filing_separately": Decimal("20000"),
+            },
+            "salt_phase_down": {
+                "magi_threshold": {
+                    "default": Decimal("500000"),
+                    "married_filing_separately": Decimal("250000"),
+                },
+                "rate": Decimal("0.30"),
+                "floor": {
+                    "default": Decimal("10000"),
+                    "married_filing_separately": Decimal("5000"),
+                },
+            },
             "capital_loss_annual_limit": {
                 "default": Decimal("3000"),
                 "married_filing_separately": Decimal("1500"),
             },
             "charitable_cash_agi_pct": Decimal("0.60"),
+            # 2025 amounts as amended by P.L. 119-21 (were 15,000 / 30,000 / 22,500).
             "standard_deduction": {
-                "single": Decimal("15000"),
-                "married_filing_jointly": Decimal("30000"),
-                "married_filing_separately": Decimal("15000"),
-                "head_of_household": Decimal("22500"),
+                "single": Decimal("15750"),
+                "married_filing_jointly": Decimal("31500"),
+                "married_filing_separately": Decimal("15750"),
+                "head_of_household": Decimal("23625"),
             },
             "qbi_deduction_pct": Decimal("0.20"),
             "qbi_taxable_income_threshold": {
@@ -75,8 +92,63 @@ TAX_LIBRARY: dict[int, dict[str, Any]] = {
                 "head_of_household": Decimal("197300"),
             },
         },
+        "self_employment": {
+            "net_earnings_factor": Decimal("0.9235"),
+            "social_security_rate": Decimal("0.124"),
+            "medicare_rate": Decimal("0.029"),
+            "social_security_wage_base": Decimal("176100"),
+        },
     },
 }
+
+
+# --------------------------------------------------------------------------
+# Rate schedules. Each schedule is a list of (upper_bound, rate) pairs in
+# ascending order; an upper_bound of None means "and above".
+# --------------------------------------------------------------------------
+
+Schedule = list[tuple[Decimal | None, Decimal]]
+
+
+def _brackets(*uppers: str) -> Schedule:
+    rates = ["0.10", "0.12", "0.22", "0.24", "0.32", "0.35", "0.37"]
+    bounds: list[Decimal | None] = [Decimal(u) for u in uppers] + [None]
+    return list(zip(bounds, (Decimal(r) for r in rates)))
+
+
+def _ltcg(zero_max: str, fifteen_max: str) -> Schedule:
+    return [(Decimal(zero_max), Decimal("0")), (Decimal(fifteen_max), Decimal("0.15")), (None, Decimal("0.20"))]
+
+
+TAX_SCHEDULES: dict[int, dict[str, dict[str, Schedule]]] = {
+    2025: {
+        # IRC §1(j); Rev. Proc. 2024-40 (rates kept permanent by P.L. 119-21).
+        "ordinary_income": {
+            "single": _brackets("11925", "48475", "103350", "197300", "250525", "626350"),
+            "married_filing_jointly": _brackets("23850", "96950", "206700", "394600", "501050", "751600"),
+            "married_filing_separately": _brackets("11925", "48475", "103350", "197300", "250525", "375800"),
+            "head_of_household": _brackets("17000", "64850", "103350", "197300", "250500", "626350"),
+        },
+        # IRC §1(h): long-term capital gains and qualified dividends.
+        "long_term_capital_gains": {
+            "single": _ltcg("48350", "533400"),
+            "married_filing_jointly": _ltcg("96700", "600050"),
+            "married_filing_separately": _ltcg("48350", "300000"),
+            "head_of_household": _ltcg("64750", "566700"),
+        },
+    },
+}
+
+
+def get_schedule(tax_year: int, name: str, filing_status: str) -> Schedule:
+    """Return a rate schedule, e.g. get_schedule(2025, 'ordinary_income', 'single')."""
+    get_tax_year_table(tax_year)
+    try:
+        return TAX_SCHEDULES[tax_year][name][filing_status]
+    except KeyError as e:
+        raise TaxLibraryError(
+            f"Tax Library has no '{name}' schedule for filing_status={filing_status!r}, tax_year={tax_year}"
+        ) from e
 
 
 def get_tax_year_table(tax_year: int) -> dict[str, Any]:
